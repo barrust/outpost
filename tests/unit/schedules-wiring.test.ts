@@ -3,7 +3,8 @@ import { homedir, tmpdir } from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { homeOrKnownCwd } from '../../src/git/known-cwd.js';
-import { createInlineDeps, createSpawnDeps } from '../../src/schedules/wiring.js';
+import { createInlineDeps, createSpawnDeps, jobRunVerdict } from '../../src/schedules/wiring.js';
+import type { JobRecord, Step } from '../../src/work/work-types.js';
 import { EnvelopeEnricherRegistry } from '../../src/schedules/schedule-envelope.js';
 import type { WorkEngine } from '../../src/work/engine.js';
 import type { SessionManager } from '../../src/session/session-manager.js';
@@ -92,5 +93,54 @@ describe('createSpawnDeps.spawnSkillSession', () => {
     const { spawned } = spawnWith(() => ({ DAEMON_AUTH: 'forged', OUTPOST_ENVELOPE: '/tmp/forged.json' }));
     expect(spawned.env.DAEMON_AUTH).toBe('real-secret');
     expect(spawned.env.OUTPOST_ENVELOPE).toBe(join(runtimeDir, 'schedule-runs', spawned.sessionId, 'envelope.json'));
+  });
+});
+
+describe('jobRunVerdict', () => {
+  const job = (state: JobRecord['state'], steps: Partial<Step>[], failure?: JobRecord['failure']) =>
+    ({ id: 'j1', state, steps, ...(failure ? { failure } : {}) }) as unknown as JobRecord;
+
+  // What submit_step_output stores: the action's output, JSON-encoded.
+  const investigateOutput = JSON.stringify({
+    findings: '## cloud-vault 2026-12-11\nHealthy: 1.39M requests, error rate 0.02% (baseline 0.03%).',
+    evidence: [{ kind: 'datadog-logs', source: 'service:cloud-vault', summary: '1.39M requests' }],
+    caveats: [],
+  });
+
+  it("reports a read.investigate step's findings instead of a bare Done", () => {
+    const r = jobRunVerdict(job('done', [{ type: 'action', state: 'resolved', output: investigateOutput }]));
+    expect(r).toEqual({
+      outcome: 'ok',
+      verdict: { summary: '## cloud-vault 2026-12-11\nHealthy: 1.39M requests, error rate 0.02% (baseline 0.03%).' },
+    });
+  });
+
+  it('prefers a summary field and uses the last step that has readable output', () => {
+    const r = jobRunVerdict(job('done', [
+      { type: 'action', state: 'resolved', output: investigateOutput },
+      { type: 'action', state: 'resolved', output: JSON.stringify({ summary: '3 stale branches deleted', findings: 'long detail' }) },
+      { type: 'action', state: 'resolved', output: '' },
+      { type: 'action', state: 'failed', output: JSON.stringify({ summary: 'not this one' }) },
+    ]));
+    expect(r.verdict.summary).toBe('3 stale branches deleted');
+  });
+
+  it('uses non-JSON or field-less output as text, capped at 4000 chars', () => {
+    expect(jobRunVerdict(job('done', [{ type: 'action', state: 'resolved', output: '  plain text  ' }])).verdict.summary)
+      .toBe('plain text');
+    expect(jobRunVerdict(job('done', [{ type: 'action', state: 'resolved', output: JSON.stringify({ count: 3 }) }])).verdict.summary)
+      .toBe('{"count":3}');
+    expect(jobRunVerdict(job('done', [{ type: 'action', state: 'resolved', output: 'x'.repeat(5000) }])).verdict.summary)
+      .toHaveLength(4000);
+  });
+
+  it('falls back to Done when no step produced output', () => {
+    expect(jobRunVerdict(job('done', [{ type: 'orchestrated', state: 'resolved' }])).verdict.summary).toBe('Done');
+  });
+
+  it('keeps the failure reason for a job that did not finish', () => {
+    expect(jobRunVerdict(job('failed', [], { reason: 'step 2 crashed' } as JobRecord['failure'])))
+      .toEqual({ outcome: 'error', verdict: { summary: 'step 2 crashed' } });
+    expect(jobRunVerdict(job('abandoned', [])).verdict.summary).toBe('Failed');
   });
 });

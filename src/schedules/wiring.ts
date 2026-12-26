@@ -10,7 +10,8 @@ import { isKnownCwd, homeOrKnownCwd } from '../git/known-cwd.js';
 import type { GuardProviders, UsageSnapshotLike } from './guards.js';
 import type { RoutingDeps } from './routing.js';
 import type { SchedulerInlineDeps, SchedulerSpawnDeps } from './scheduler.js';
-import type { What } from './types.js';
+import type { RunVerdict, What } from './types.js';
+import type { JobRecord } from '../work/work-types.js';
 import { runScript, scriptTimeoutMs } from './script-runner.js';
 import { runGh } from '../integrations/gh-cli.js';
 import type { NativeHandlerRegistry } from './native-handlers.js';
@@ -216,6 +217,38 @@ export function createInlineDeps(
       return fn();
     },
   };
+}
+
+// A schedule-spawned job's verdict is what routing posts to Slack/GitHub, so it carries the
+// job's last step output rather than a bare "Done" that tells the reader nothing.
+export function jobRunVerdict(job: JobRecord): { outcome: 'ok' | 'error'; verdict: RunVerdict } {
+  if (job.state !== 'done') return { outcome: 'error', verdict: { summary: job.failure?.reason ?? 'Failed' } };
+  for (const s of [...job.steps].reverse()) {
+    if (s.type !== 'action' || s.state !== 'resolved' || !s.output) continue;
+    const text = readableOutput(s.output);
+    if (text) return { outcome: 'ok', verdict: { summary: text.slice(0, 4000) } };
+  }
+  return { outcome: 'ok', verdict: { summary: 'Done' } };
+}
+
+// Step output is the action's JSON-encoded result (submit_step_output). `summary` is the
+// common human-facing field across output schemas; read.investigate's is `findings`.
+function readableOutput(raw: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return raw.trim();
+  }
+  if (typeof parsed === 'string') return parsed.trim();
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const o = parsed as Record<string, unknown>;
+    for (const key of ['summary', 'findings']) {
+      const v = o[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+  }
+  return raw.trim();
 }
 
 // `repo` is treated the same as elsewhere in the schedules data model: a local checkout path

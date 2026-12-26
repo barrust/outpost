@@ -123,7 +123,7 @@ import { whatLabel, type Trigger, type What } from './schedules/types.js';
 import { Scheduler, SkipRun } from './schedules/scheduler.js';
 import { TokenScheduler } from './schedules/token-scheduler.js';
 import { registerSchedulesRoutes } from './routes/schedules.js';
-import { createGuardProviders, createInlineDeps, createRoutingDeps, createSpawnDeps } from './schedules/wiring.js';
+import { createGuardProviders, createInlineDeps, createRoutingDeps, createSpawnDeps, jobRunVerdict } from './schedules/wiring.js';
 import { NativeHandlerRegistry } from './schedules/native-handlers.js';
 import { EnvelopeEnricherRegistry } from './schedules/schedule-envelope.js';
 import { buildImprovementPack, parsePackOpts, selectActionToImprove } from './actions/improvement-pack.js';
@@ -1612,10 +1612,7 @@ async function main() {
       const schedule = scheduleRun ? schedulesStore.get(scheduleRun.scheduleId) : undefined;
       runsCapture.onJobEvent(ev.job, schedule ? { id: schedule.id, name: schedule.name, skill: whatLabel(schedule.what) } : undefined);
       if (terminal) {
-        void scheduler.completeRunByRef({ jobId: ev.job.id }, {
-          outcome: ev.job.state === 'done' ? 'ok' : 'error',
-          verdict: { summary: ev.job.state === 'done' ? 'Done' : (ev.job.failure?.reason ?? 'Failed') },
-        });
+        void scheduler.completeRunByRef({ jobId: ev.job.id }, jobRunVerdict(ev.job));
       }
     } else {
       notifyAll({ type: 'work_job_changed', jobId: ev.jobId, job: null });
